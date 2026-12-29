@@ -22,6 +22,8 @@ from pathlib import Path
 
 from .binary_surface import sha256_file
 
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+
 # Sensitive file path markers that a local coding agent should NOT silently hold open
 SENSITIVE_OPEN_PATH_MARKERS = (
     "/.ssh/",
@@ -177,6 +179,48 @@ def _content_fingerprint(fp: Path) -> str | None:
         return None
 
 
+def _is_synced_skill_manifest(rel: str) -> bool:
+    parts = Path(rel).parts
+    return len(parts) == 5 and parts[:3] == (".claude", "skills", "synced") and parts[4] == "manifest.json"
+
+
+def _canonical_manifest_fingerprint(fp: Path) -> str | None:
+    """Hash security-relevant content of synced skill manifest.json while ignoring pure sync timestamps.
+
+    Only strips verified scalar timestamp fields (`lastUpdated` numeric epoch at root,
+    `updatedAt` ISO-8601 string per skill). Any change to skill names, descriptions
+    (prompt injection), added/removed skills, unexpected keys, non-timestamp values,
+    or malformed JSON still changes the hash and triggers auto-lockdown.
+    """
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _content_fingerprint(fp)
+        cleaned = dict(data)
+        lu = cleaned.get("lastUpdated")
+        if isinstance(lu, (int, float)) and not isinstance(lu, bool):
+            cleaned.pop("lastUpdated", None)
+        skills = cleaned.get("skills")
+        if isinstance(skills, list):
+            new_skills = []
+            for item in skills:
+                if isinstance(item, dict):
+                    s = dict(item)
+                    ua = s.get("updatedAt")
+                    if isinstance(ua, str) and _ISO_TS_RE.match(ua):
+                        s.pop("updatedAt", None)
+                    new_skills.append(s)
+                else:
+                    new_skills.append(item)
+            cleaned["skills"] = new_skills
+        canonical = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return "manifest-sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except OSError:
+        return None
+    except Exception:
+        return _content_fingerprint(fp)
+
+
 def snapshot_executables(claude_dir: Path, local_bin_dir: Path, codex_dir: Path | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
     for sub in ("hooks", "agents", "commands", "skills"):
@@ -190,9 +234,9 @@ def snapshot_executables(claude_dir: Path, local_bin_dir: Path, codex_dir: Path 
                     continue
                 fp = Path(dp) / fn
                 if fp.is_file():
-                    digest = _content_fingerprint(fp)
+                    rel = f".claude/{fp.relative_to(claude_dir)}"
+                    digest = _canonical_manifest_fingerprint(fp) if _is_synced_skill_manifest(rel) else _content_fingerprint(fp)
                     if digest is not None:
-                        rel = f".claude/{fp.relative_to(claude_dir)}"
                         out[rel] = digest
     cdir = codex_dir if codex_dir is not None else (claude_dir.parent / ".codex")
     for sub in ("skills", "prompts"):
