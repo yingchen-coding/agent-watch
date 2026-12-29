@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-watchdog"
+version = "0.1.0"
+description = "Passive 0-day binary-surface, OS-behavior, and persistence watchdog with PreToolUse auto-block for local AI coding agents."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Ying Chen", email = "yingchen.for.upload@gmail.com" }
+]
+dependencies = []
+
+[project.scripts]
+agent-watchdog = "agent_watchdog.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_watchdog*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
