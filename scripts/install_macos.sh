@@ -11,6 +11,10 @@ CODEX_HOOKS_PATH="$HOME/.codex/hooks.json"
 PLIST_PATH="$HOME/Library/LaunchAgents/com.agent-watch.daemon.plist"
 
 mkdir -p "$HOME/.claude/hooks" "$HOME/.claude/state" "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
+UID_NUM="$(id -u)"
+
+# Stop any running daemon before updating hook files to avoid transient WatchPaths alerts
+launchctl bootout "gui/$UID_NUM/com.agent-watch.daemon" 2>/dev/null || true
 
 # 1. Copy agent_watchdog package + launcher into ~/.claude/hooks/ (outside TCC-protected ~/Documents so launchd runs cleanly!)
 rm -rf "$HOME/.claude/hooks/agent_watchdog"
@@ -136,9 +140,7 @@ cat > "$PLIST_PATH" <<PL
 PL
 plutil -lint "$PLIST_PATH"
 
-# 4. Initialize clean baseline & reload LaunchAgent
-UID_NUM="$(id -u)"
+# 4. Initialize clean baseline & load LaunchAgent
 "$PY" "$HOOK_PATH" --accept --check
-launchctl bootout "gui/$UID_NUM/com.agent-watch.daemon" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
 echo "Installed agent-watchdog cleanly."

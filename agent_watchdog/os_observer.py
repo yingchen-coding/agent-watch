@@ -166,6 +166,17 @@ def _parse_codex_toml_sensitive(path: Path) -> tuple[str, dict[str, str], list[s
         return f"_parse_error:{sha256_file(path)[:12]}", {}, []
 
 
+def _content_fingerprint(fp: Path) -> str | None:
+    """Return content SHA-256 for files <= 16 MB (ignores no-op mtime-only rewrites)."""
+    try:
+        st = fp.stat()
+        if st.st_size <= 16 * 1024 * 1024:
+            return sha256_file(fp)
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return None
+
+
 def snapshot_executables(claude_dir: Path, local_bin_dir: Path, codex_dir: Path | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
     for sub in ("hooks", "agents", "commands", "skills"):
@@ -179,9 +190,10 @@ def snapshot_executables(claude_dir: Path, local_bin_dir: Path, codex_dir: Path 
                     continue
                 fp = Path(dp) / fn
                 if fp.is_file():
-                    rel = f".claude/{fp.relative_to(claude_dir)}"
-                    st = fp.stat()
-                    out[rel] = f"{st.st_size}:{st.st_mtime_ns}"
+                    digest = _content_fingerprint(fp)
+                    if digest is not None:
+                        rel = f".claude/{fp.relative_to(claude_dir)}"
+                        out[rel] = digest
     cdir = codex_dir if codex_dir is not None else (claude_dir.parent / ".codex")
     for sub in ("skills", "prompts"):
         root = cdir / sub
@@ -194,9 +206,10 @@ def snapshot_executables(claude_dir: Path, local_bin_dir: Path, codex_dir: Path 
                     continue
                 fp = Path(dp) / fn
                 if fp.is_file():
-                    rel = f".codex/{fp.relative_to(cdir)}"
-                    st = fp.stat()
-                    out[rel] = f"{st.st_size}:{st.st_mtime_ns}"
+                    digest = _content_fingerprint(fp)
+                    if digest is not None:
+                        rel = f".codex/{fp.relative_to(cdir)}"
+                        out[rel] = digest
     if local_bin_dir.is_dir():
         for entry in sorted(local_bin_dir.iterdir()):
             if entry.name.startswith(".") or entry.name == "__pycache__":

@@ -284,10 +284,22 @@ def test_codex_toml_fallback_matches_tomllib_and_skips_pycache(tmp_path: Path):
     pc = cdir / "hooks" / "pkg" / "__pycache__"
     pc.mkdir(parents=True)
     (pc / "mod.cpython-312.pyc").write_bytes(b"\x00" * 32)
-    (cdir / "hooks" / "real.py").write_text("print(1)\n", encoding="utf-8")
-    execs = obs.snapshot_executables(cdir, tmp_path / ".local" / "bin")
-    assert ".claude/hooks/real.py" in execs
-    assert not any("__pycache__" in k or k.endswith(".pyc") for k in execs)
+    real_py = cdir / "hooks" / "real.py"
+    real_py.write_text("print(1)\n", encoding="utf-8")
+    execs_before = obs.snapshot_executables(cdir, tmp_path / ".local" / "bin")
+    assert ".claude/hooks/real.py" in execs_before
+    assert not any("__pycache__" in k or k.endswith(".pyc") for k in execs_before)
+
+    # Identical rewrite (mtime bump only, e.g. periodic manifest sync) must NOT change fingerprint
+    os.utime(real_py, (real_py.stat().st_atime + 60, real_py.stat().st_mtime + 60))
+    assert obs.snapshot_executables(cdir, tmp_path / ".local" / "bin") == execs_before
+
+    # Same-size content modification MUST change fingerprint (even with preserved mtime)
+    st0 = real_py.stat()
+    real_py.write_text("print(2)\n", encoding="utf-8")
+    os.utime(real_py, (st0.st_atime, st0.st_mtime))
+    execs_tampered = obs.snapshot_executables(cdir, tmp_path / ".local" / "bin")
+    assert execs_tampered[".claude/hooks/real.py"] != execs_before[".claude/hooks/real.py"]
 
 
 def test_self_test_command_passes():

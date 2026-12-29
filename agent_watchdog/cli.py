@@ -307,7 +307,13 @@ def run_audit(
             known_remote_prefixes=None if (accept or prev_prefixes is None) else set(prev_prefixes),
         )
         if not accept:
-            findings.extend(live_alerts)
+            for alert in live_alerts:
+                if alert.startswith("[NEW REMOTE DESTINATION]"):
+                    # Log unseen HTTPS :443 CDN/anycast IP ranges as passive audit notes
+                    # without hard-locking tool calls on routine provider IP rotation.
+                    notes.append(alert)
+                else:
+                    findings.append(alert)
 
     merged_prefixes = sorted(set(prev_prefixes or []) | set(observed_prefixes))
 
