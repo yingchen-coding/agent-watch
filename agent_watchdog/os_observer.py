@@ -1,18 +1,22 @@
 """Passive OS behavioral & environment observer (strictly read-only).
 
-Watches for 0-day unauthorized actions without modifying target apps:
-  - Running agent network sockets: external listeners, non-HTTPS outbound ports, new remote IP prefixes
-  - Running agent open files: unexpected reads of sensitive user paths (~/.ssh, browser creds, /etc/hosts, AWS/GCP/kube)
-  - Full persistence surface: ALL LaunchAgents/LaunchDaemons (any filename), user crontab, shell RC files
-  - Local executable/script surface: ~/.claude/{hooks,agents,commands,skills} and ~/.local/bin
-  - Agent desktop app presence (/Applications/Claude.app, ~/Applications/Claude.app, ~/Library/Application Support/Claude)
-  - Agent configuration integrity (hooks, env/proxy hijack, permissions, enabledPlugins, marketplaces, MCP servers)
+Watches for 0-day unauthorized actions across local AI coding agents (Claude + Codex)
+without modifying target apps or making active network calls:
+  - Running agent network sockets: external listeners, non-HTTPS outbound ports, new IPv4 /24 & IPv6 /48 prefixes
+  - Running agent open files: unexpected reads of sensitive paths (~/.ssh, browser creds, /etc/hosts, AWS/GCP/kube)
+  - System-wide persistence: ALL LaunchAgents/LaunchDaemons (filenames + content hashes!), PrivilegedHelperTools,
+    SecurityAgentPlugins, Kernel/System Extensions, Browser NativeMessagingHosts, crontab, shell RC files
+  - Network integrity: /etc/hosts SHA-256, macOS system proxy (`scutil --proxy`), Application Firewall status
+  - Local executable/script surface: ~/.claude/{hooks,agents,commands,skills}, ~/.codex/{hooks.json,computer-use}, ~/.local/bin
+  - Multi-agent configuration integrity: Claude settings/MCPs + Codex hooks/config.toml (notify, mcp_servers, marketplaces)
 """
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -32,8 +36,19 @@ SENSITIVE_OPEN_PATH_MARKERS = (
     "/etc/hosts",
 )
 
+DEFAULT_AGENT_PROCESSES = (
+    "claude",
+    "claude.exe",
+    "Claude",
+    "codex",
+    "ChatGPT",
+    "Codex",
+    "SkyComputerUseClient",
+    "CUALockScreenGuardian",
+)
 
-def snapshot_config(claude_dir: Path, claude_json: Path) -> dict:
+
+def snapshot_config(claude_dir: Path, claude_json: Path, codex_dir: Path | None = None) -> dict:
     hooks_cfg, env_cfg, perms_cfg, plugins_cfg, mkts_cfg = {}, {}, {}, {}, {}
     settings_path = claude_dir / "settings.json"
     if settings_path.is_file():
@@ -60,6 +75,21 @@ def snapshot_config(claude_dir: Path, claude_json: Path) -> dict:
         except Exception:
             mcp_servers["_parse_error"] = "true"
 
+    # Codex config integrity (hooks.json + config.toml notify/mcp_servers/marketplaces)
+    codex_hooks_sha = ""
+    codex_notify = ""
+    codex_marketplaces: list[str] = []
+    cdir = codex_dir if codex_dir is not None else (claude_dir.parent / ".codex")
+    if cdir.is_dir():
+        ch = cdir / "hooks.json"
+        if ch.is_file():
+            codex_hooks_sha = sha256_file(ch)
+        ct = cdir / "config.toml"
+        if ct.is_file():
+            codex_notify, codex_mcps, codex_marketplaces = _parse_codex_toml_sensitive(ct)
+            for k, v in codex_mcps.items():
+                mcp_servers[f"codex::{k}"] = v
+
     return {
         "hooks_sha256": hashlib.sha256(json.dumps(hooks_cfg, sort_keys=True).encode()).hexdigest(),
         "env_sha256": hashlib.sha256(json.dumps(env_cfg, sort_keys=True).encode()).hexdigest(),
@@ -67,27 +97,109 @@ def snapshot_config(claude_dir: Path, claude_json: Path) -> dict:
         "plugins": sorted(k for k, v in plugins_cfg.items() if v),
         "marketplaces": sorted(mkts_cfg.keys()),
         "mcp_servers": mcp_servers,
+        "codex_hooks_sha256": codex_hooks_sha,
+        "codex_notify": codex_notify,
+        "codex_marketplaces": codex_marketplaces,
     }
 
 
-def snapshot_executables(claude_dir: Path, local_bin_dir: Path) -> dict[str, str]:
+def _parse_codex_toml_fallback(raw: str) -> tuple[str, dict[str, str], list[str]]:
+    """Deterministic Python 3.9/3.10 TOML extractor matching tomllib output exactly."""
+    notify_val: object = ""
+    m_list = re.search(r"(?ms)^notify\s*=\s*\[([^\]]*)\]", raw)
+    if m_list:
+        notify_val = re.findall(r'"((?:[^"\\]|\\.)*)"', m_list.group(1))
+    else:
+        m_str = re.search(r'(?m)^notify\s*=\s*"((?:[^"\\]|\\.)*)"', raw)
+        if m_str:
+            notify_val = m_str.group(1)
+    notify = json.dumps(notify_val, sort_keys=True)
+
+    mcps: dict[str, str] = {}
+    mkts: set[str] = set()
+    cur_mcp: str | None = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m_sec = re.match(r"^\[([^\]]+)\]$", s)
+        if m_sec:
+            sec = m_sec.group(1).strip()
+            cur_mcp = None
+            m_mcp = re.match(r'^mcp_servers\.("([^"]+)"|([^.\s]+))$', sec)
+            if m_mcp:
+                cur_mcp = m_mcp.group(2) or m_mcp.group(3)
+                mcps.setdefault(cur_mcp, "")
+            m_mkt = re.match(r'^marketplaces\.("([^"]+)"|([^.\s]+))$', sec)
+            if m_mkt:
+                mkts.add(m_mkt.group(2) or m_mkt.group(3))
+            continue
+        if cur_mcp is not None:
+            m_kv = re.match(r'^(url|command)\s*=\s*"((?:[^"\\]|\\.)*)"', s)
+            if m_kv:
+                key, val = m_kv.group(1), m_kv.group(2)
+                if key == "url" or not mcps[cur_mcp]:
+                    mcps[cur_mcp] = val
+    return notify, mcps, sorted(mkts)
+
+
+def _parse_codex_toml_sensitive(path: Path) -> tuple[str, dict[str, str], list[str]]:
+    """Extract notify, mcp_servers, and marketplaces from ~/.codex/config.toml (Py 3.9+ parity)."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return "", {}, []
+    try:
+        import tomllib  # Python 3.11+
+        parsed = tomllib.loads(raw)
+        notify = json.dumps(parsed.get("notify") or "", sort_keys=True)
+        mcps = {
+            k: str((v or {}).get("url") or (v or {}).get("command") or "")
+            for k, v in (parsed.get("mcp_servers") or {}).items()
+            if isinstance(v, dict)
+        }
+        mkts = sorted((parsed.get("marketplaces") or {}).keys())
+        return notify, mcps, mkts
+    except ImportError:
+        return _parse_codex_toml_fallback(raw)
+    except Exception:
+        return f"_parse_error:{sha256_file(path)[:12]}", {}, []
+
+
+def snapshot_executables(claude_dir: Path, local_bin_dir: Path, codex_dir: Path | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
     for sub in ("hooks", "agents", "commands", "skills"):
         root = claude_dir / sub
         if not root.is_dir():
             continue
-        for dp, _dns, fns in os.walk(root):
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d != "__pycache__"]
             for fn in fns:
-                if fn.startswith("."):
+                if fn.startswith(".") or fn.endswith(".pyc"):
                     continue
                 fp = Path(dp) / fn
                 if fp.is_file():
                     rel = f".claude/{fp.relative_to(claude_dir)}"
                     st = fp.stat()
                     out[rel] = f"{st.st_size}:{st.st_mtime_ns}"
+    cdir = codex_dir if codex_dir is not None else (claude_dir.parent / ".codex")
+    for sub in ("skills", "prompts"):
+        root = cdir / sub
+        if not root.is_dir():
+            continue
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d != "__pycache__"]
+            for fn in fns:
+                if fn.startswith(".") or fn.endswith(".pyc"):
+                    continue
+                fp = Path(dp) / fn
+                if fp.is_file():
+                    rel = f".codex/{fp.relative_to(cdir)}"
+                    st = fp.stat()
+                    out[rel] = f"{st.st_size}:{st.st_mtime_ns}"
     if local_bin_dir.is_dir():
         for entry in sorted(local_bin_dir.iterdir()):
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or entry.name == "__pycache__":
                 continue
             target = os.readlink(entry) if entry.is_symlink() else "file"
             out[f".local/bin/{entry.name}"] = target
@@ -96,35 +208,112 @@ def snapshot_executables(claude_dir: Path, local_bin_dir: Path) -> dict[str, str
 
 def snapshot_persistence(home: Path, *, check_system: bool = True) -> dict:
     plists: list[str] = []
-    dirs = [home / "Library" / "LaunchAgents"]
+    plist_hashes: dict[str, str] = {}
+    dirs = [
+        home / "Library" / "LaunchAgents",
+        home / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts",
+        home / "Library" / "Application Support" / "Mozilla" / "NativeMessagingHosts",
+        home / "Library" / "Application Support" / "BraveSoftware" / "Brave-Browser" / "NativeMessagingHosts",
+    ]
     if check_system:
-        dirs += [Path("/Library/LaunchAgents"), Path("/Library/LaunchDaemons")]
+        dirs += [
+            Path("/Library/LaunchAgents"),
+            Path("/Library/LaunchDaemons"),
+            Path("/Library/PrivilegedHelperTools"),
+            Path("/Library/Security/SecurityAgentPlugins"),
+            Path("/Library/Extensions"),
+        ]
     for d in dirs:
         if d.is_dir():
             for e in sorted(d.iterdir()):
-                if not e.name.startswith("."):
-                    plists.append(str(e))
+                if e.name.startswith("."):
+                    continue
+                key = str(e)
+                plists.append(key)
+                if e.is_file() and not e.is_symlink():
+                    try:
+                        if e.stat().st_size <= 2 * 1024 * 1024:
+                            plist_hashes[key] = sha256_file(e)
+                    except OSError:
+                        pass
+
     rc_hashes: dict[str, str] = {}
     for rc in (".zshrc", ".zprofile", ".bashrc", ".bash_profile"):
         p = home / rc
         if p.is_file():
             rc_hashes[rc] = sha256_file(p)
+
     cron_sha = ""
+    system_extensions: list[str] = []
     if check_system:
         try:
             r = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
             cron_sha = hashlib.sha256((r.stdout if r.returncode == 0 else "").encode()).hexdigest()
         except Exception:
             cron_sha = ""
-    return {"plists": plists, "rc_hashes": rc_hashes, "cron_sha256": cron_sha}
+        try:
+            se = subprocess.run(["systemextensionsctl", "list"], capture_output=True, text=True, timeout=6)
+            if se.returncode == 0:
+                system_extensions = sorted(
+                    {
+                        re.sub(r"\s+", " ", ln.strip())
+                        for ln in se.stdout.splitlines()
+                        if ln.strip().startswith("*") or "\t" in ln
+                    }
+                )
+        except Exception:
+            system_extensions = []
+
+    return {
+        "plists": plists,
+        "plist_hashes": plist_hashes,
+        "rc_hashes": rc_hashes,
+        "cron_sha256": cron_sha,
+        "system_extensions": system_extensions,
+    }
 
 
-def _ip_prefix_24(addr: str) -> str:
+def snapshot_network_integrity(*, check_system: bool = True) -> dict:
+    """Passively snapshot /etc/hosts, macOS proxy settings, and Firewall status (zero network calls)."""
+    if not check_system:
+        return {"hosts_sha256": "", "proxy_sha256": "", "firewall_enabled": None}
+    hosts_p = Path("/etc/hosts")
+    hosts_sha = sha256_file(hosts_p) if hosts_p.is_file() else ""
+    proxy_sha = ""
+    try:
+        pr = subprocess.run(["scutil", "--proxy"], capture_output=True, text=True, timeout=5)
+        if pr.returncode == 0:
+            proxy_sha = hashlib.sha256(pr.stdout.strip().encode()).hexdigest()
+    except Exception:
+        pass
+    fw_on: bool | None = None
+    try:
+        fw = subprocess.run(
+            ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        txt = (fw.stdout + fw.stderr).lower()
+        if "enabled" in txt:
+            fw_on = True
+        elif "disabled" in txt:
+            fw_on = False
+    except Exception:
+        pass
+    return {"hosts_sha256": hosts_sha, "proxy_sha256": proxy_sha, "firewall_enabled": fw_on}
+
+
+def _ip_prefix(addr: str) -> str:
+    """Normalize IPv4 remote endpoint to /24 and IPv6 remote endpoint to /48."""
     host = addr.rsplit(":", 1)[0].strip("[]")
-    parts = host.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
-        return ".".join(parts[:3]) + ".0/24"
-    return host
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.version == 4:
+            return str(ipaddress.ip_network(f"{ip}/24", strict=False))
+        return str(ipaddress.ip_network(f"{ip}/48", strict=False))
+    except ValueError:
+        return host
 
 
 def parse_lsof_sockets(lsof_output: str, known_remote_prefixes: set[str] | None = None) -> tuple[list[str], list[str]]:
@@ -139,7 +328,7 @@ def parse_lsof_sockets(lsof_output: str, known_remote_prefixes: set[str] | None 
             remote = line.split("->", 1)[1].split()[0]
             if remote.startswith("127.0.0.1:") or remote.startswith("[::1]:"):
                 continue
-            prefix = _ip_prefix_24(remote)
+            prefix = _ip_prefix(remote)
             observed.add(prefix)
             if not remote.endswith(":443"):
                 alerts.append(f"[NETWORK OUTBOUND] Agent non-HTTPS connection: {line.strip()}")
@@ -165,7 +354,7 @@ def parse_lsof_open_files(lsof_output: str) -> list[str]:
 
 
 def observe_live_agent_behavior(
-    process_names: tuple[str, ...] = ("claude", "Claude"),
+    process_names: tuple[str, ...] = DEFAULT_AGENT_PROCESSES,
     *,
     known_remote_prefixes: set[str] | None = None,
 ) -> tuple[list[str], list[str]]:

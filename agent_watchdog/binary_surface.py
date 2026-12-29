@@ -1,18 +1,21 @@
 """Passive 0-day binary surface analyzer (zero hardcoded malware names, strictly read-only).
 
-Inspects local agent binaries and resource directories without modifying target files:
-  1. Apple codesign strict verification + TeamIdentifier continuity.
+Inspects local agent binaries, desktop app bundles, and resource directories without
+modifying target files:
+  1. Apple codesign strict verification + TeamIdentifier continuity (incl. symlink-wrapper apps).
   2. Mach-O linked shared libraries (`otool -L`) diff against accepted baseline.
-  3. Mach-O imported privacy/hardware/input/network/security symbols (`nm -u`) diff.
+  3. Mach-O imported privacy/hardware/input/attestation/network/security symbols (`nm -u`) diff.
   4. Embedded native/binary module manifest (`/$bunfs/root/*`) diff (codename-agnostic).
-  5. High-entropy encrypted payload detector (Shannon entropy >= 7.5 bits/byte on non-media/non-archive blobs).
+  5. High-entropy encrypted payload + unidentified compiled binary (Mach-O/ELF) detector.
 """
 from __future__ import annotations
 
 import hashlib
 import math
 import os
+import plistlib
 import re
+import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -22,6 +25,7 @@ SENSITIVE_SYMBOL_RE = re.compile(
     r"(?:^|_)(?:"
     r"IOHID|IOPlatform|IORegistry|IOService|IOKit|"
     r"SecItem|SecKeychain|SecTrust|SecCode|"
+    r"DCDevice|DCAppAttest|DeviceCheck|"
     r"CGEventTap|CGDisplayCreateImage|SCStream|SCShareableContent|"
     r"AXUIElement|AXIsProcessTrusted|"
     r"AVCaptureDevice|CLLocationManager|"
@@ -41,15 +45,29 @@ KNOWN_COMPRESSED_EXTS = {
     ".gz", ".gzip", ".zip", ".zst", ".xz", ".bz2", ".tar", ".tgz",
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".pdf",
     ".mp3", ".mp4", ".wav", ".ogg", ".m4a", ".woff", ".woff2", ".ttf", ".otf",
-    ".pyc", ".sqlite", ".db-wal", ".db-shm",
+    ".pyc", ".sqlite", ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm",
 }
 
 BINARY_EXTS = {".bin", ".dylib", ".so", ".node", ".wasm", ".dat", ".pak", ".enc", ".blob"}
 
-# Non-sensitive chat/log/history subdirectories under ~/.claude excluded from entropy/binary scan
+COMPILED_MAGIC_PREFIXES = (
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64 LE
+    b"\xfe\xed\xfa\xcf",  # Mach-O 64 BE
+    b"\xce\xfa\xed\xfe",  # Mach-O 32 LE
+    b"\xca\xfe\xba\xbe",  # Mach-O Universal
+    b"\x7fELF",           # ELF
+)
+
+# Non-executable chat/log/history/browser-cache subdirectories pruned during walks
 IGNORED_AGENT_SUBDIRS = {
+    ".git",
     "file-history", "paste-cache", "debug", "projects", "backups",
     "sessions", "session-env", "telemetry", "downloads", "cache",
+    "shell_snapshots", "generated_images", "sqlite", "log",
+    "thread-writer-locks", "mcp-oauth-locks", "todos", "plans",
+    "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "IndexedDB", "Local Storage", "Session Storage", "WebStorage",
+    "Crashpad", "Shared Dictionary", "blob_storage", "Partitions", "sentry",
 }
 
 
@@ -73,11 +91,50 @@ def shannon_entropy(data: bytes) -> float:
     return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
+def is_compiled_binary(path: Path) -> bool:
+    """Return True if path begins with a Mach-O, ELF, or Windows PE executable header."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    if any(head.startswith(m) for m in COMPILED_MAGIC_PREFIXES):
+        return True
+    if head[:2] == b"MZ" and path.suffix.lower() in {".exe", ".dll", ".bin"}:
+        return True
+    return False
+
+
+def read_app_version(app_path: Path) -> str:
+    """Read CFBundleShortVersionString (or CFBundleVersion) from a macOS .app bundle."""
+    plist_path = app_path / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        return ""
+    try:
+        with plist_path.open("rb") as f:
+            info = plistlib.load(f)
+        return str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "")
+    except Exception:
+        return ""
+
+
+def resolve_codesign_target(path: Path) -> Path:
+    """For symlink-wrapper .app bundles (e.g. URL handlers), resolve to the linked executable."""
+    if path.is_dir() and path.suffix == ".app":
+        macos_dir = path / "Contents" / "MacOS"
+        if macos_dir.is_dir():
+            entries = list(macos_dir.iterdir())
+            if entries and all(e.is_symlink() for e in entries):
+                return entries[0].resolve()
+    return path
+
+
 def inspect_codesign(path: Path) -> dict:
     """Passively verify Apple code signature and extract TeamIdentifier."""
+    target = resolve_codesign_target(path)
     try:
         v = subprocess.run(
-            ["codesign", "--verify", "--strict", str(path)],
+            ["codesign", "--verify", "--strict", str(target)],
             capture_output=True,
             text=True,
             timeout=15,
@@ -85,7 +142,7 @@ def inspect_codesign(path: Path) -> dict:
         valid = v.returncode == 0
         err = "" if valid else (v.stderr or v.stdout).strip()
         info = subprocess.run(
-            ["codesign", "-dv", "--verbose=2", str(path)],
+            ["codesign", "-dv", "--verbose=2", str(target)],
             capture_output=True,
             text=True,
             timeout=10,
@@ -145,7 +202,6 @@ def inspect_sensitive_imports(path: Path) -> list[str]:
 def inspect_embedded_bunfs(path: Path) -> list[str]:
     """Return sorted list of embedded native/binary modules inside a Bun single-file executable."""
     found: set[str] = set()
-    # Stream in overlapping chunks so we avoid holding >300MB twice in memory
     overlap = b""
     with path.open("rb") as f:
         while True:
@@ -159,10 +215,100 @@ def inspect_embedded_bunfs(path: Path) -> list[str]:
     return sorted(found)
 
 
-def profile_binary(path: Path, *, check_codesign: bool = True) -> dict:
+def discover_agent_binaries(
+    home: Path,
+    versions_dir: Path,
+    *,
+    codex_dir: Path | None = None,
+    check_system: bool = True,
+) -> list[tuple[str, Path]]:
+    """Discover installed local AI coding agent binaries across native, Homebrew/npm, and desktop helpers.
+
+    Returns a deduplicated list of `(family, binary_path)` pairs where `family` groups
+    version-to-version diffs cleanly (so Claude and Codex baselines never collide).
+    """
+    found: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+
+    def _add(family: str, p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp.is_file() and rp not in seen:
+            seen.add(rp)
+            found.append((family, rp))
+
+    # 1. Versioned single-file agent binaries (~/.local/share/claude/versions/*)
+    if versions_dir.is_dir():
+        for entry in sorted(versions_dir.iterdir()):
+            if entry.is_file():
+                _add("claude_cli", entry)
+
+    # 2. Homebrew / npm / PATH installed CLI binaries (Claude Code + Codex CLI)
+    if check_system:
+        for cmd, family in (("claude", "claude_cli"), ("codex", "codex_cli")):
+            which_p = shutil.which(cmd)
+            if which_p:
+                resolved = Path(which_p).resolve()
+                if is_compiled_binary(resolved):
+                    _add(family, resolved)
+
+        for cand in (
+            Path("/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+            Path("/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+        ):
+            if cand.is_file():
+                _add("claude_cli", cand)
+
+        for codex_pkg in (
+            Path("/opt/homebrew/lib/node_modules/@openai/codex"),
+            Path("/usr/local/lib/node_modules/@openai/codex"),
+        ):
+            if codex_pkg.is_dir():
+                for bin_name in ("codex", "codex-code-mode-host"):
+                    for match in codex_pkg.glob(f"node_modules/@openai/*/vendor/*/bin/{bin_name}"):
+                        if match.is_file():
+                            _add(f"codex_cli:{bin_name}", match)
+
+    # 3. Codex plugin appserver & computer-use binaries inside ~/.codex
+    cdir = codex_dir if codex_dir is not None else (home / ".codex")
+    if cdir.is_dir():
+        appserver_bin = cdir / "plugins" / ".plugin-appserver" / "codex"
+        if appserver_bin.is_file():
+            _add("codex_appserver", appserver_bin)
+
+    # 4. Desktop app native helper binaries (Claude.app & ChatGPT.app/Codex.app)
+    desktop_helper_specs: list[tuple[str, Path]] = []
+    if check_system:
+        desktop_helper_specs += [
+            ("claude_desktop", Path("/Applications/Claude.app")),
+            ("codex_desktop", Path("/Applications/ChatGPT.app")),
+            ("codex_desktop", Path("/Applications/Codex.app")),
+        ]
+    desktop_helper_specs += [
+        ("claude_desktop", home / "Applications" / "Claude.app"),
+        ("codex_desktop", home / "Applications" / "Codex.app"),
+    ]
+    for fam, app in desktop_helper_specs:
+        if not app.is_dir():
+            continue
+        for sub in ("Contents/Helpers", "Contents/Resources/native"):
+            sub_dir = app / sub
+            if not sub_dir.is_dir():
+                continue
+            for item in sorted(sub_dir.iterdir()):
+                if item.is_file() and not item.is_symlink() and is_compiled_binary(item):
+                    _add(f"{fam}:{item.name}", item)
+
+    return found
+
+
+def profile_binary(path: Path, *, check_codesign: bool = True, family: str = "agent") -> dict:
     """Build a complete passive surface fingerprint for a binary file (strictly read-only)."""
     st = path.stat()
     return {
+        "family": family,
         "path": str(path),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
@@ -180,7 +326,7 @@ def diff_binary_surface(new_prof: dict, ref_prof: dict | None) -> list[str]:
     Flags 0-day surface escalations without relying on any hardcoded malware name:
       - Invalid code signature or changed Apple TeamIdentifier
       - Any newly linked Mach-O framework/dylib
-      - Any newly imported privacy/hardware/input/security OS symbol
+      - Any newly imported privacy/hardware/input/attestation/security OS symbol
       - Any newly embedded `$bunfs/root/*` native/binary payload
     """
     alerts: list[str] = []
@@ -228,9 +374,10 @@ def scan_unidentified_blobs(
     entropy_threshold: float = 7.5,
     min_blob_bytes: int = 4096,
 ) -> tuple[list[str], dict[str, str]]:
-    """Passively detect ANY new binary or high-entropy encrypted payload (regardless of filename).
+    """Passively detect ANY new binary, compiled executable, or high-entropy encrypted payload.
 
-    Returns (alerts, current_blob_hashes).
+    Codename-agnostic: catches renamed encrypted blobs, unexpected `.bin`/`.node`/`.dylib`,
+    and extensionless Mach-O/ELF executables. Returns (alerts, current_blob_hashes).
     """
     alerts: list[str] = []
     current_blobs: dict[str, str] = {}
@@ -240,9 +387,7 @@ def scan_unidentified_blobs(
             continue
         for dirpath, dirnames, filenames in os.walk(root):
             dp = Path(dirpath)
-            # Prune non-executable chat/history directories inside ~/.claude
-            if dp == root:
-                dirnames[:] = [d for d in dirnames if d not in IGNORED_AGENT_SUBDIRS]
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_AGENT_SUBDIRS]
             for fn in filenames:
                 if fn.startswith("."):
                     continue
@@ -253,15 +398,16 @@ def scan_unidentified_blobs(
                 if ext in KNOWN_COMPRESSED_EXTS:
                     continue
                 try:
-                    size = fp.stat().st_size
+                    st = fp.stat()
+                    size = st.st_size
                 except OSError:
                     continue
 
                 is_bin_ext = ext in BINARY_EXTS
+                is_compiled = (size >= min_blob_bytes) and (is_bin_ext or ext == "" or bool(st.st_mode & 0o111)) and is_compiled_binary(fp)
                 is_high_entropy = False
                 ent = 0.0
                 if (is_bin_ext or size >= min_blob_bytes) and size <= 32 * 1024 * 1024:
-                    # Sample up to 64KB to compute Shannon entropy quickly without heavy I/O
                     if is_bin_ext or ext in ("", ".tmp", ".cache", ".idx", ".obj", ".so"):
                         try:
                             with fp.open("rb") as f:
@@ -271,13 +417,18 @@ def scan_unidentified_blobs(
                         except OSError:
                             continue
 
-                if is_bin_ext or is_high_entropy:
+                if is_bin_ext or is_compiled or is_high_entropy:
                     key = str(fp)
                     digest = sha256_file(fp)
                     current_blobs[key] = digest
                     prev = known_hashes.get(key)
                     if prev is None:
-                        tag = f"high-entropy={ent:.2f}" if is_high_entropy else f"ext={ext}"
+                        if is_high_entropy:
+                            tag = f"high-entropy={ent:.2f}"
+                        elif is_compiled and not is_bin_ext:
+                            tag = "compiled-binary"
+                        else:
+                            tag = f"ext={ext}"
                         alerts.append(f"[UNIDENTIFIED BLOB] New binary/encrypted file ({tag}, {size}B): {fp}")
                     elif prev != digest:
                         alerts.append(f"[MODIFIED BLOB] Binary/encrypted file changed: {fp}")
