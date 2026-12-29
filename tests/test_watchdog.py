@@ -302,6 +302,43 @@ def test_codex_toml_fallback_matches_tomllib_and_skips_pycache(tmp_path: Path):
     assert execs_tampered[".claude/hooks/real.py"] != execs_before[".claude/hooks/real.py"]
 
 
+def test_failed_scan_preserves_accepted_clean_binary_baseline(tmp_path: Path):
+    env = _seed_clean_sandbox(tmp_path)
+    f0, _, b0 = cli.run_audit(
+        home=env["root"],
+        claude_dir=env["cdir"],
+        codex_dir=env["xdir"],
+        versions_dir=env["vdir"],
+        local_bin_dir=env["bdir"],
+        baseline_path=env["bpath"],
+        lockdown_path=env["lpath"],
+        accept=True,
+        check_system_apps=False,
+    )
+    cli.save_json(b0, env["bpath"])
+    assert f0 == []
+    orig_key = str(env["good"].resolve())
+    orig_sha = b0["scanned_binaries"][orig_key]["sha256"]
+
+    # Overwrite the same binary path with a rogue embedded module
+    env["good"].write_bytes(b"tampered /$bunfs/root/audio-capture.node /$bunfs/root/evil.bin")
+    f1, _, b1 = cli.run_audit(
+        home=env["root"],
+        claude_dir=env["cdir"],
+        codex_dir=env["xdir"],
+        versions_dir=env["vdir"],
+        local_bin_dir=env["bdir"],
+        baseline_path=env["bpath"],
+        lockdown_path=env["lpath"],
+        accept=False,
+        check_system_apps=False,
+    )
+    assert any("evil.bin" in a for a in f1)
+    # Clean accepted baseline at that path must remain intact until --accept
+    assert b1["scanned_binaries"][orig_key]["clean"] is True
+    assert b1["scanned_binaries"][orig_key]["sha256"] == orig_sha
+
+
 def test_self_test_command_passes():
     assert cli.run_self_test() == 0
 

@@ -17,6 +17,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -129,33 +130,63 @@ def resolve_codesign_target(path: Path) -> Path:
     return path
 
 
+def _wait_file_stable(path: Path, *, max_wait_s: float = 6.0, poll_s: float = 1.0) -> None:
+    """Wait briefly until a freshly written file's (size, mtime_ns) stops changing."""
+    deadline = time.monotonic() + max_wait_s
+    prev: tuple[int, int] | None = None
+    while time.monotonic() < deadline:
+        try:
+            st = path.stat()
+            cur = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return
+        if prev is not None and cur == prev:
+            return
+        prev = cur
+        time.sleep(poll_s)
+
+
+def _run_codesign_once(target: Path) -> dict:
+    v = subprocess.run(
+        ["codesign", "--verify", "--strict", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    valid = v.returncode == 0
+    err = "" if valid else (v.stderr or v.stdout).strip()
+    info = subprocess.run(
+        ["codesign", "-dv", "--verbose=2", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    blob = (info.stderr or "") + (info.stdout or "")
+    m_team = re.search(r"TeamIdentifier=(\S+)", blob)
+    m_id = re.search(r"Identifier=(\S+)", blob)
+    return {
+        "valid": valid,
+        "error": err,
+        "team_id": m_team.group(1) if m_team else "UNKNOWN",
+        "identifier": m_id.group(1) if m_id else "UNKNOWN",
+    }
+
+
 def inspect_codesign(path: Path) -> dict:
     """Passively verify Apple code signature and extract TeamIdentifier."""
     target = resolve_codesign_target(path)
     try:
-        v = subprocess.run(
-            ["codesign", "--verify", "--strict", str(target)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        valid = v.returncode == 0
-        err = "" if valid else (v.stderr or v.stdout).strip()
-        info = subprocess.run(
-            ["codesign", "-dv", "--verbose=2", str(target)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        blob = (info.stderr or "") + (info.stdout or "")
-        m_team = re.search(r"TeamIdentifier=(\S+)", blob)
-        m_id = re.search(r"Identifier=(\S+)", blob)
-        return {
-            "valid": valid,
-            "error": err,
-            "team_id": m_team.group(1) if m_team else "UNKNOWN",
-            "identifier": m_id.group(1) if m_id else "UNKNOWN",
-        }
+        res = _run_codesign_once(target)
+        if not res["valid"] and target.is_file():
+            try:
+                age_s = time.time() - target.stat().st_mtime
+            except OSError:
+                age_s = 999.0
+            if age_s < 10.0:
+                # Re-verify once after a freshly written binary settles (prevents mid-write races)
+                _wait_file_stable(target)
+                res = _run_codesign_once(target)
+        return res
     except FileNotFoundError:
         return {"valid": True, "error": "", "team_id": "UNAVAILABLE", "identifier": "UNAVAILABLE"}
     except Exception as exc:
@@ -304,9 +335,18 @@ def discover_agent_binaries(
     return found
 
 
-def profile_binary(path: Path, *, check_codesign: bool = True, family: str = "agent") -> dict:
+def profile_binary(
+    path: Path,
+    *,
+    check_codesign: bool = True,
+    family: str = "agent",
+    settle_fresh: bool = False,
+) -> dict:
     """Build a complete passive surface fingerprint for a binary file (strictly read-only)."""
     st = path.stat()
+    if settle_fresh and (time.time() - st.st_mtime) < 5.0:
+        _wait_file_stable(path)
+        st = path.stat()
     return {
         "family": family,
         "path": str(path),

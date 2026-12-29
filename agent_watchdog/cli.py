@@ -22,6 +22,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -165,13 +166,20 @@ def run_audit(
             continue
 
         ref_prof = None if accept else ref_by_family.get(family)
-        prof = profile_binary(entry, check_codesign=check_system_apps, family=family)
+        prof = profile_binary(
+            entry,
+            check_codesign=check_system_apps,
+            family=family,
+            settle_fresh=check_system_apps,
+        )
         bin_alerts = diff_binary_surface(prof, ref_prof)
         findings.extend(bin_alerts)
         clean = not bin_alerts
         prof["clean"] = clean or accept
         prof["scanned_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-        scanned_bins[cache_key] = prof
+        # Never clobber an already-accepted clean baseline entry with an unclean scan
+        if clean or accept or not (isinstance(cached, dict) and cached.get("clean") is True):
+            scanned_bins[cache_key] = prof
         if clean:
             notes.append(
                 f"Passive baseline clean ({family}): {entry.name} "
@@ -455,6 +463,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"macOS Firewall:        {'ENABLED' if fw else ('DISABLED' if fw is False else 'UNKNOWN')}")
         print(f"Lockdown active:       {'YES (' + str(len(lock.get('findings') or [])) + ' findings)' if LOCKDOWN_PATH.is_file() else 'NO'}")
         return 2 if LOCKDOWN_PATH.is_file() else 0
+
+    if args.watch:
+        # Allow WatchPaths-triggered installs/updates to finish writing large binaries before scanning
+        time.sleep(3.0)
 
     findings, notes, updated = run_audit(accept=args.accept)
     save_json(updated, BASELINE_PATH)
