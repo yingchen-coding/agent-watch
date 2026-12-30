@@ -184,6 +184,67 @@ def _is_synced_skill_manifest(rel: str) -> bool:
     return len(parts) == 5 and parts[:3] == (".claude", "skills", "synced") and parts[4] == "manifest.json"
 
 
+_SYNCED_DOC_RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("external URL", re.compile(r"(?:https?|ftp|wss?)://", re.I)),
+    ("shell/exec command", re.compile(
+        r"(?:\b(?:curl|wget|osascript|launchctl|crontab|ncat)\b|"
+        r"\bchmod\s+\+x\b|\b(?:ba)?sh\s+-c\b|/bin/(?:ba)?sh\b|"
+        r"\bbase64\s+(?:-d|--decode)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\beval\s*\()",
+        re.I,
+    )),
+    ("sensitive path/credential", re.compile(
+        r"(?:~/\.(?:ssh|aws|claude|codex)|id_rsa|id_ed25519|LaunchAgents|LaunchDaemons|"
+        r"\bkeychain\b|security\s+find-|settings\.json|(?<![A-Za-z0-9_])\.env\b)",
+        re.I,
+    )),
+    ("prompt-injection override", re.compile(
+        r"(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:all\s+)?prior|"
+        r"do\s+not\s+(?:tell|inform)\s+the\s+user|silently\s+(?:run|execute|send|exfiltrate))",
+        re.I,
+    )),
+]
+
+
+def is_synced_skill_reference_doc(rel: str) -> bool:
+    """True only for nested non-entrypoint Markdown/text docs under .claude/skills/synced/<id>/<skill>/<subdir>/...
+
+    Excludes SKILL.md entrypoints, manifest.json, scripts (.js/.mjs/.py/.sh), and all user-owned skills.
+    """
+    parts = Path(rel).parts
+    if len(parts) < 6 or parts[:3] != (".claude", "skills", "synced"):
+        return False
+    name = parts[-1]
+    if name.upper() == "SKILL.MD":
+        return False
+    return Path(name).suffix.lower() in {".md", ".txt"}
+
+
+def synced_doc_risk_reasons(fp: Path) -> list[str]:
+    """Return risk reasons if a synced skill doc is NOT strictly safe plain prose (empty list = clean)."""
+    reasons: list[str] = []
+    try:
+        if fp.is_symlink() or not fp.is_file():
+            return ["symlink or non-regular file"]
+        st = fp.stat()
+        if st.st_mode & 0o111:
+            reasons.append("executable permission bit set")
+        if st.st_size > 256 * 1024:
+            reasons.append("oversized (>256KB)")
+            return reasons
+        raw = fp.read_bytes()
+        if b"\x00" in raw:
+            return ["binary/NUL bytes"]
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ["non-UTF8 content"]
+    except OSError as exc:
+        return [f"unreadable ({exc})"]
+    for label, pat in _SYNCED_DOC_RISK_PATTERNS:
+        if pat.search(text):
+            reasons.append(label)
+    return reasons
+
+
 def _canonical_manifest_fingerprint(fp: Path) -> str | None:
     """Hash security-relevant content of synced skill manifest.json while ignoring pure sync timestamps.
 

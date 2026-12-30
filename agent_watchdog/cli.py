@@ -35,11 +35,13 @@ from .binary_surface import (
     scan_unidentified_blobs,
 )
 from .os_observer import (
+    is_synced_skill_reference_doc,
     observe_live_agent_behavior,
     snapshot_config,
     snapshot_executables,
     snapshot_network_integrity,
     snapshot_persistence,
+    synced_doc_risk_reasons,
 )
 
 HOME = Path.home()
@@ -229,16 +231,36 @@ def run_audit(
     # 3. Passive executable/script baseline diff (~/.claude, ~/.codex, ~/.local/bin)
     exec_now = snapshot_executables(claude_dir, local_bin_dir, codex_dir=eff_codex_dir)
     exec_prev = baseline.get("executables")
+    exec_baseline_out = exec_now if (accept or exec_prev is None) else dict(exec_prev)
     if exec_prev is not None and not accept:
         new_execs = sorted(k for k in exec_now if k not in exec_prev)
         mod_execs = sorted(
             k for k in exec_now
             if k in exec_prev and exec_now[k] != exec_prev[k] and not k.endswith("/claude") and not k.endswith("/codex")
         )
-        if new_execs:
-            findings.append(f"[NEW EXECUTABLE/SCRIPT] Added: {', '.join(new_execs[:8])}")
-        if mod_execs:
-            findings.append(f"[MODIFIED HOOK/SCRIPT] Changed: {', '.join(mod_execs[:8])}")
+        hard_new: list[str] = []
+        hard_mod: list[str] = []
+        benign_docs: list[str] = []
+        for bucket, items in (("new", new_execs), ("mod", mod_execs)):
+            for rel in items:
+                if is_synced_skill_reference_doc(rel):
+                    fp = claude_dir / Path(rel).relative_to(".claude")
+                    risks = synced_doc_risk_reasons(fp)
+                    if not risks:
+                        benign_docs.append(rel)
+                        exec_baseline_out[rel] = exec_now[rel]
+                    else:
+                        findings.append(f"[SUSPICIOUS SYNCED SKILL DOC] {rel} ({', '.join(risks)})")
+                elif bucket == "new":
+                    hard_new.append(rel)
+                else:
+                    hard_mod.append(rel)
+        if benign_docs:
+            notes.append(f"[SYNCED SKILL DOC UPDATED] Clean prose update (0 risk indicators): {', '.join(benign_docs[:8])}")
+        if hard_new:
+            findings.append(f"[NEW EXECUTABLE/SCRIPT] Added: {', '.join(hard_new[:8])}")
+        if hard_mod:
+            findings.append(f"[MODIFIED HOOK/SCRIPT] Changed: {', '.join(hard_mod[:8])}")
 
     # 4. System-wide persistence diff (ALL LaunchAgents/Daemons + content hashes, PrivilegedHelperTools,
     #    SecurityAgentPlugins, Extensions, NativeMessagingHosts, System Extensions, crontab, shell RCs)
@@ -342,7 +364,7 @@ def run_audit(
         "desktop_apps": current_desktops if (accept or "desktop_apps" not in baseline) else list(known_desktops),
         "desktop_app_versions": current_app_versions if (accept or "desktop_app_versions" not in baseline) else prev_app_versions,
         "known_blobs": current_blobs if (accept or prev_blobs is None) else prev_blobs,
-        "executables": exec_now if (accept or exec_prev is None) else exec_prev,
+        "executables": exec_baseline_out,
         "persistence": pers_now if (accept or pers_prev is None) else pers_prev,
         "config": cfg_now if (accept or cfg_prev is None) else cfg_prev,
         "network_integrity": net_now if (accept or net_prev is None) else net_prev,
